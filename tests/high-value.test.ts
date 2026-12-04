@@ -2,10 +2,14 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test, { after, before } from "node:test";
+import test, { after, before, type TestContext } from "node:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import Stripe from "stripe";
+import nextHeaders from "next/headers";
+import { NextRequest } from "next/server";
+import { randomUUID } from "node:crypto";
+import { SESSION_COOKIE_NAME } from "../src/lib/auth-session";
 
 type DbModule = typeof import("../src/lib/db");
 type CompatibilityModule = typeof import("../src/lib/server/compatibility-checker");
@@ -36,6 +40,20 @@ async function createAuthenticatedSessionCookie(emailPrefix: string): Promise<st
   if (!session.ok) throw new Error("session should be created");
   const { SESSION_COOKIE_NAME } = await import("../src/lib/auth-session");
   return `${SESSION_COOKIE_NAME}=${session.token}`;
+}
+
+async function useTestSession(t: TestContext, role: "USER" | "ADMIN") {
+  const cookie = await createAuthenticatedSessionCookie("admin-write");
+  const { cookies } = new NextRequest("https://example.test", { headers: { cookie } });
+  const session = cookies.get(SESSION_COOKIE_NAME);
+  assert.ok(session);
+  const user = await db.getUserFromSessionToken(session.value);
+  assert.ok(user);
+  if (role === "ADMIN") {
+    await db.getAdapter().execute("UPDATE users SET role = 'ADMIN' WHERE id = ?", [user.id]);
+  }
+  t.mock.method(nextHeaders, "cookies", async () => cookies);
+  return user.id;
 }
 
 async function firstScheduledCriticalPricingItem() {
@@ -1043,7 +1061,7 @@ test("admin pricing override source appears in diagnostics", async () => {
   )));
 });
 
-test("admin pricing override API has no public write access and enforces expiry", async () => {
+test("admin pricing override API has no public write access and enforces expiry", async (t) => {
   const route = await import("../src/app/api/admin/pricing-overrides/route");
   const target = (await db.listHealthCriticalPriceTrackableItems())[0];
   assert.ok(target);
@@ -1060,6 +1078,7 @@ test("admin pricing override API has no public write access and enforces expiry"
     }),
   }));
   assert.equal(unauthenticated.status, 401);
+  const adminUserId = await useTestSession(t, "ADMIN");
 
   const oldToken = process.env.ADMIN_API_TOKEN;
   try {
@@ -1081,6 +1100,20 @@ test("admin pricing override API has no public write access and enforces expiry"
     assert.equal(tooLong.status, 400);
     const payload = await tooLong.json() as { message?: string };
     assert.match(payload.message ?? "", /within 14 days/);
+
+    const saved = await route.POST(new Request("https://example.test/api/admin/pricing-overrides", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        category: target.category,
+        itemId: target.itemId,
+        marketAvgEur: target.basePriceEur,
+        sourceNote: "Admin attribution fixture",
+        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+      }),
+    }));
+    assert.equal(saved.status, 200);
+    assert.equal((await saved.json()).override.created_by, `admin_user:${adminUserId}`);
   } finally {
     if (oldToken === undefined) delete process.env.ADMIN_API_TOKEN;
     else process.env.ADMIN_API_TOKEN = oldToken;
@@ -4738,7 +4771,7 @@ test("admin repair UI is wired to same-origin session-safe endpoint", async () =
   assert.match(reconcileRouteSource, /requestOriginIsAllowed/);
   assert.match(reconcileButtonSource, /\/api\/admin\/orders\/reconcile-stripe/);
   assert.match(reconcileButtonSource, /credentials: "same-origin"/);
-  assert.match(fulfillRouteSource, /requireAdminAccess/);
+  assert.match(fulfillRouteSource, /requireAdminSession/);
   assert.match(fulfillRouteSource, /requestOriginIsAllowed/);
   assert.match(fulfillButtonSource, /\/api\/admin\/orders\/mark-fulfilled/);
   assert.match(fulfillButtonSource, /does not resend payment emails/);
@@ -4746,7 +4779,31 @@ test("admin repair UI is wired to same-origin session-safe endpoint", async () =
   assert.match(operationsSource, /AdminFulfillOrderButton/);
 });
 
-test("admin fulfillment action requires payment confirmation and is idempotent", async () => {
+test("fulfillment and pricing writes reject the operations bearer and ordinary sessions", async (t) => {
+  const previous = process.env.ADMIN_API_TOKEN;
+  const bearer = randomUUID();
+  process.env.ADMIN_API_TOKEN = bearer;
+  try {
+    const fulfillment = await import("../src/app/api/admin/orders/mark-fulfilled/route");
+    const pricing = await import("../src/app/api/admin/pricing-overrides/route");
+    async function checkWrites(expectedStatus: number) {
+      for (const [path, route] of [["orders/mark-fulfilled", fulfillment], ["pricing-overrides", pricing]] as const) {
+        const response = await route.POST(new Request(`https://example.test/api/admin/${path}`, {
+          method: "POST", headers: { authorization: `Bearer ${bearer}` },
+        }));
+        assert.equal(response.status, expectedStatus, path);
+      }
+    }
+    await checkWrites(401);
+    await useTestSession(t, "USER");
+    await checkWrites(403);
+  } finally {
+    if (previous === undefined) delete process.env.ADMIN_API_TOKEN;
+    else process.env.ADMIN_API_TOKEN = previous;
+  }
+});
+
+test("admin fulfillment action requires payment confirmation and is idempotent", async (t) => {
   const oldToken = process.env.ADMIN_API_TOKEN;
   process.env.ADMIN_API_TOKEN = "fulfill-token";
 
@@ -4764,6 +4821,7 @@ test("admin fulfillment action requires payment confirmation and is idempotent",
         status: "PAID",
         itemId: 82,
       });
+      const adminUserId = await useTestSession(t, "ADMIN");
       const route = await import("../src/app/api/admin/orders/mark-fulfilled/route");
       const post = (orderId: number) => route.POST(new Request("https://example.test/api/admin/orders/mark-fulfilled", {
         method: "POST",
@@ -4794,15 +4852,17 @@ test("admin fulfillment action requires payment confirmation and is idempotent",
 
       const paidOrder = await db.getOrderById(paidOrderId);
       assert.equal(paidOrder?.fulfilled_at, firstPayload.fulfilledAt);
+      assert.equal(paidOrder?.fulfilled_by_user_id, adminUserId);
       assert.equal(paidOrder?.customer_email_sent_at, null);
       assert.equal(paidOrder?.admin_email_sent_at, null);
       assert.equal(sent.length, 0);
 
-      const actions = await db.getAdapter().queryAll<{ action: string; result: string }>(
-        "SELECT action, result FROM admin_order_actions WHERE order_id = ? ORDER BY id ASC",
+      const actions = await db.getAdapter().queryAll<{ result: string; actor_user_id: number | null }>(
+        "SELECT result, actor_user_id FROM admin_order_actions WHERE order_id = ? ORDER BY id ASC",
         [paidOrderId],
       );
       assert.deepEqual(actions.map((action) => action.result), ["fulfilled", "already_fulfilled"]);
+      assert.deepEqual(actions.map((action) => action.actor_user_id), [adminUserId, adminUserId]);
     });
   } finally {
     if (oldToken === undefined) delete process.env.ADMIN_API_TOKEN;
