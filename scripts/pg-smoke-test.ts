@@ -1,11 +1,9 @@
-import { Pool } from "pg";
+// Isolate PostgreSQL smoke fixtures in a rollback-only schema.
+import { randomUUID } from "node:crypto";
+import { pathToFileURL } from "node:url";
+import { Client } from "pg";
 
-const DATABASE_URL = process.argv[2];
-if (!DATABASE_URL) {
-  console.error("Usage: npx tsx scripts/pg-smoke-test.ts <DATABASE_URL>");
-  process.exit(1);
-}
-
+const DISPOSABLE_DATABASE_REQUIRED = "The smoke test requires a disposable database named llmlab_smoke.";
 const PASS = "✅ PASS";
 const FAIL = "❌ FAIL";
 let failures = 0;
@@ -19,11 +17,41 @@ function assert(condition: boolean, label: string, detail?: string) {
   }
 }
 
-async function main() {
-  const pool = new Pool({ connectionString: DATABASE_URL, ssl: false });
+export async function withSmokeSchema(client: Client, run: () => Promise<void>): Promise<void> {
+  await client.query("BEGIN");
+  try {
+    const target = await client.query<{ disposable: boolean }>(
+      "SELECT pg_catalog.current_database() = 'llmlab_smoke' AS disposable",
+    );
+    if (target.rows[0]?.disposable !== true) {
+      throw new Error(DISPOSABLE_DATABASE_REQUIRED);
+    }
 
-  console.log(`\nDATABASE_URL: ${DATABASE_URL.replace(/:([^@]+)@/, ":****@")}`);
-  const ver = await pool.query("SELECT version()");
+    const schema = `smoke_${randomUUID().replaceAll("-", "")}`;
+    await client.query(`CREATE SCHEMA ${schema}`);
+    await client.query(`SET LOCAL search_path TO ${schema}, pg_catalog, pg_temp`);
+    await run();
+  } finally {
+    await client.query("ROLLBACK");
+  }
+}
+
+async function rejectsConstraint(client: Client, code: string, write: () => Promise<unknown>) {
+  await client.query("SAVEPOINT constraint_check");
+  try {
+    await write();
+    return false;
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === code) return true;
+    throw error;
+  } finally {
+    await client.query("ROLLBACK TO SAVEPOINT constraint_check");
+    await client.query("RELEASE SAVEPOINT constraint_check");
+  }
+}
+
+async function runChecks(client: Client) {
+  const ver = await client.query("SELECT version()");
   console.log(`Postgres: ${ver.rows[0].version.split(",")[0]}\n`);
 
   // ── 1. Create all tables (replicating migration DDL) ──
@@ -293,7 +321,7 @@ async function main() {
   let ddlOk = true;
   for (const sql of ddl) {
     try {
-      await pool.query(sql);
+      await client.query(sql);
     } catch (e) {
       ddlOk = false;
       console.log(`${FAIL} DDL: ${String(e instanceof Error ? e.message : e).slice(0, 120)}`);
@@ -303,7 +331,7 @@ async function main() {
 
   for (const { col, ref } of alterCols) {
     try {
-      await pool.query(`ALTER TABLE profile_builds ADD COLUMN ${col} INTEGER REFERENCES ${ref}`);
+      await client.query(`ALTER TABLE profile_builds ADD COLUMN ${col} INTEGER REFERENCES ${ref}`);
     } catch {
       // column may already exist
     }
@@ -317,7 +345,7 @@ async function main() {
   ];
   for (const t of idxTables) {
     try {
-      await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_${t}_name_uniq ON ${t}(name)`);
+      await client.query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_${t}_name_uniq ON ${t}(name)`);
     } catch { /* */ }
   }
 
@@ -335,15 +363,15 @@ async function main() {
   for (const table of seqTables) {
     const seqName = `${table}_id_seq`;
     try {
-      await pool.query(`CREATE SEQUENCE IF NOT EXISTS ${seqName}`);
-      await pool.query(`ALTER TABLE ${table} ALTER COLUMN id SET DEFAULT nextval('${seqName}')`);
-      await pool.query(`ALTER SEQUENCE ${seqName} OWNED BY ${table}.id`);
-      const maxResult = await pool.query(`SELECT MAX(id) AS max_id FROM ${table}`);
+      await client.query(`CREATE SEQUENCE IF NOT EXISTS ${seqName}`);
+      await client.query(`ALTER TABLE ${table} ALTER COLUMN id SET DEFAULT nextval('${seqName}')`);
+      await client.query(`ALTER SEQUENCE ${seqName} OWNED BY ${table}.id`);
+      const maxResult = await client.query(`SELECT MAX(id) AS max_id FROM ${table}`);
       const maxId = maxResult.rows[0]?.max_id;
       if (maxId != null) {
-        await pool.query(`SELECT setval('${seqName}', ${maxId})`);
+        await client.query(`SELECT setval('${seqName}', ${maxId})`);
       } else {
-        await pool.query(`SELECT setval('${seqName}', 1, false)`);
+        await client.query(`SELECT setval('${seqName}', 1, false)`);
       }
     } catch (e) {
       assert(false, `${table} sequence setup`, e instanceof Error ? e.message : String(e));
@@ -356,7 +384,7 @@ async function main() {
   for (const table of seqTables) {
     const seqName = `${table}_id_seq`;
     try {
-      const r = await pool.query(`SELECT last_value, is_called FROM ${seqName}`);
+      const r = await client.query(`SELECT last_value, is_called FROM ${seqName}`);
       const { last_value, is_called } = r.rows[0];
       console.log(`  ${table}: ${seqName} last_value=${last_value} is_called=${is_called}`);
     } catch (e) {
@@ -368,19 +396,19 @@ async function main() {
   console.log("\n--- Seed Data ---");
 
   // Insert a GPU and CPU (required FK targets for profile_builds)
-  await pool.query(
+  await client.query(
     `INSERT INTO gpus (name, brand, vram_gb, architecture, tdp_watts, ai_score, price_eur)
      VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT(name) DO UPDATE SET price_eur = EXCLUDED.price_eur`,
     ["NVIDIA RTX 4090", "NVIDIA", 24, "Ada Lovelace", 450, 100, 1800],
   );
-  await pool.query(
+  await client.query(
     `INSERT INTO cpus (name, brand, cores, threads, base_clock_ghz, boost_clock_ghz, socket, tdp_watts, ai_score, price_eur)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT DO NOTHING`,
     ["AMD Ryzen 9 7950X", "AMD", 16, 32, 4.5, 5.7, "AM5", 170, 90, 550],
   );
 
-  const gpuRow = await pool.query("SELECT id FROM gpus WHERE name = $1", ["NVIDIA RTX 4090"]);
-  const cpuRow = await pool.query("SELECT id FROM cpus WHERE name = $1", ["AMD Ryzen 9 7950X"]);
+  const gpuRow = await client.query("SELECT id FROM gpus WHERE name = $1", ["NVIDIA RTX 4090"]);
+  const cpuRow = await client.query("SELECT id FROM cpus WHERE name = $1", ["AMD Ryzen 9 7950X"]);
   assert(gpuRow.rows.length === 1, "GPU seeded", `got ${gpuRow.rows.length} rows`);
   assert(cpuRow.rows.length === 1, "CPU seeded", `got ${cpuRow.rows.length} rows`);
 
@@ -392,86 +420,86 @@ async function main() {
   console.log("\n--- Auto-Increment Insert Tests ---");
 
   // users
-  await pool.query(
+  await client.query(
     "INSERT INTO users (email, password_hash, role, created_at) VALUES ($1, $2, $3, $4)",
     ["test@smoke.com", "hash:key", "USER", new Date().toISOString()],
   );
-  const u = await pool.query("SELECT id FROM users WHERE email = $1", ["test@smoke.com"]);
+  const u = await client.query("SELECT id FROM users WHERE email = $1", ["test@smoke.com"]);
   const userId = u.rows[0]?.id;
   assert(userId > 0, `users auto-id: ${userId}`);
 
   // sessions
-  await pool.query(
+  await client.query(
     "INSERT INTO sessions (user_id, token_hash, expires_at, created_at) VALUES ($1, $2, $3, $4)",
     [userId, "tokenhash123", new Date(Date.now() + 86400000).toISOString(), new Date().toISOString()],
   );
-  const s = await pool.query("SELECT id FROM sessions WHERE user_id = $1 ORDER BY id DESC LIMIT 1", [userId]);
+  const s = await client.query("SELECT id FROM sessions WHERE user_id = $1 ORDER BY id DESC LIMIT 1", [userId]);
   assert(s.rows[0]?.id > 0, `sessions auto-id: ${s.rows[0]?.id}`);
 
   // orders
-  await pool.query(
+  await client.query(
     `INSERT INTO orders (user_id, profile_build_id, order_item_type, order_item_id, build_name, amount_eur_cents, currency, status, created_at, updated_at)
      VALUES ($1, 0, 'GPU', $2, 'Test Order', 180000, 'eur', 'PENDING', $3, $4)`,
     [userId, gpuId, new Date().toISOString(), new Date().toISOString()],
   );
-  const o = await pool.query("SELECT id FROM orders WHERE user_id = $1 ORDER BY id DESC LIMIT 1", [userId]);
+  const o = await client.query("SELECT id FROM orders WHERE user_id = $1 ORDER BY id DESC LIMIT 1", [userId]);
   assert(o.rows[0]?.id > 0, `orders auto-id: ${o.rows[0]?.id}`);
 
   // price_history
-  await pool.query(
+  await client.query(
     "INSERT INTO price_history (category, item_id, price_eur, source, recorded_at) VALUES ($1, $2, $3, $4, $5)",
-    ["gpu", gpuId, 1850.50, "test_source", new Date().toISOString()],
+    ["gpu", gpuId, 1850, "test_source", new Date().toISOString()],
   );
-  const ph = await pool.query("SELECT id FROM price_history WHERE source = $1 ORDER BY id DESC LIMIT 1", ["test_source"]);
+  const ph = await client.query("SELECT id FROM price_history WHERE source = $1 ORDER BY id DESC LIMIT 1", ["test_source"]);
   assert(ph.rows[0]?.id > 0, `price_history auto-id: ${ph.rows[0]?.id}`);
 
   // estonian_price_checks
-  await pool.query(
+  await client.query(
     `INSERT INTO estonian_price_checks (category, item_id, item_name, base_price_eur, market_avg_eur, assembly_markup_pct, final_price_eur, sample_count, sources, checked_at)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
      ON CONFLICT(category, item_id) DO UPDATE SET final_price_eur = EXCLUDED.final_price_eur`,
     ["gpu", gpuId, "NVIDIA RTX 4090", 1800, 1850.50, 15.0, 2128.08, 3, "1a.ee, Kaup24", new Date().toISOString()],
   );
-  const epc = await pool.query("SELECT id FROM estonian_price_checks WHERE category = $1 AND item_id = $2", ["gpu", gpuId]);
+  const epc = await client.query("SELECT id FROM estonian_price_checks WHERE category = $1 AND item_id = $2", ["gpu", gpuId]);
   assert(epc.rows[0]?.id > 0, `estonian_price_checks auto-id: ${epc.rows[0]?.id}`);
 
   // stripe_webhook_events
   const evtId = `evt_test_${Date.now()}`;
-  await pool.query(
+  await client.query(
     "INSERT INTO stripe_webhook_events (event_id, event_type, created_at) VALUES ($1, $2, $3)",
     [evtId, "checkout.session.completed", new Date().toISOString()],
   );
-  const swe = await pool.query("SELECT id FROM stripe_webhook_events WHERE event_id = $1", [evtId]);
+  const swe = await client.query("SELECT id FROM stripe_webhook_events WHERE event_id = $1", [evtId]);
   assert(swe.rows[0]?.id > 0, `stripe_webhook_events auto-id: ${swe.rows[0]?.id}`);
 
   // seed_runs
-  await pool.query(
+  await client.query(
     "INSERT INTO seed_runs (seed_version, applied_at) VALUES ($1, $2)",
     [99, new Date().toISOString()],
   );
-  const sr = await pool.query("SELECT id FROM seed_runs WHERE seed_version = $1", [99]);
+  const sr = await client.query("SELECT id FROM seed_runs WHERE seed_version = $1", [99]);
   assert(sr.rows[0]?.id > 0, `seed_runs auto-id: ${sr.rows[0]?.id}`);
 
   // schema_migrations
-  await pool.query(
+  await client.query(
     "INSERT INTO schema_migrations (version, name, applied_at) VALUES ($1, $2, $3)",
     [99, "smoke_test", new Date().toISOString()],
   );
-  const sm = await pool.query("SELECT version FROM schema_migrations WHERE version = $1", [99]);
+  const sm = await client.query("SELECT version FROM schema_migrations WHERE version = $1", [99]);
   assert(sm.rows.length === 1, `schema_migrations insert: version ${sm.rows[0]?.version}`);
 
   // gpus (additional row without explicit id)
-  await pool.query(
+  await client.query(
     `INSERT INTO gpus (name, brand, vram_gb, architecture, tdp_watts, ai_score, price_eur)
      VALUES ($1, $2, $3, $4, $5, $6, $7)`,
     ["SMOKE_TEST_GPU", "TestBrand", 8, "TestArch", 200, 30, 400],
   );
-  const g2 = await pool.query("SELECT id FROM gpus WHERE name = $1", ["SMOKE_TEST_GPU"]);
+  const g2 = await client.query("SELECT id FROM gpus WHERE name = $1", ["SMOKE_TEST_GPU"]);
   assert(g2.rows[0]?.id > gpuId, `gpus auto-id (${g2.rows[0]?.id}) > seeded id (${gpuId})`);
 
   // ── 7. Test second insert into same table (sequence increments correctly) ──
   console.log("\n--- Sequence Increment Verification ---");
-  const u2 = await pool.query(
+  const u2 = await client.query(
     "INSERT INTO users (email, password_hash, role, created_at) VALUES ($1, $2, $3, $4) RETURNING id",
     ["test2@smoke.com", "hash:key", "USER", new Date().toISOString()],
   );
@@ -479,64 +507,47 @@ async function main() {
 
   // ── 8. Test ON CONFLICT DO UPDATE (seed pattern) ──
   console.log("\n--- ON CONFLICT Seed Pattern ---");
-  await pool.query(
+  await client.query(
     `INSERT INTO gpus (name, brand, vram_gb, architecture, tdp_watts, ai_score, price_eur)
      VALUES ($1, $2, $3, $4, $5, $6, $7)
      ON CONFLICT(name) DO UPDATE SET price_eur = EXCLUDED.price_eur`,
     ["NVIDIA RTX 4090", "NVIDIA", 24, "Ada Lovelace", 450, 100, 1850],
   );
-  const gpuUpd = await pool.query("SELECT id, price_eur FROM gpus WHERE name = $1", ["NVIDIA RTX 4090"]);
+  const gpuUpd = await client.query("SELECT id, price_eur FROM gpus WHERE name = $1", ["NVIDIA RTX 4090"]);
   assert(gpuUpd.rows[0]?.price_eur === 1850, `ON CONFLICT update: price changed to ${gpuUpd.rows[0]?.price_eur}`);
   assert(gpuUpd.rows[0]?.id === gpuId, `id unchanged after ON CONFLICT (${gpuUpd.rows[0]?.id} === ${gpuId})`);
 
   // ── 9. Test CHECK constraints ──
   console.log("\n--- CHECK Constraints ---");
-  let checkOk = false;
-  try {
-    await pool.query("INSERT INTO users (email, password_hash, role, created_at) VALUES ($1, $2, $3, $4)", ["bad@role.com", "h:k", "SUPERADMIN", new Date().toISOString()]);
-  } catch (e: unknown) {
-    checkOk = String(e).includes("violates check constraint");
-  }
+  const checkOk = await rejectsConstraint(client, "23514", () => client.query(
+    "INSERT INTO users (email, password_hash, role, created_at) VALUES ($1, $2, $3, $4)",
+    ["bad@role.com", "h:k", "SUPERADMIN", new Date().toISOString()],
+  ));
   assert(checkOk, "invalid role rejected by CHECK constraint");
 
-  let orderCheckOk = false;
-  try {
-    await pool.query(
-      `INSERT INTO orders (user_id, profile_build_id, order_item_type, order_item_id, build_name, amount_eur_cents, currency, status, created_at, updated_at)
-       VALUES ($1, 0, 'GPU', $2, 'Test', 100, 'eur', 'INVALID_STATUS', $3, $4)`,
-      [userId, gpuId, new Date().toISOString(), new Date().toISOString()],
-    );
-  } catch (e: unknown) {
-    orderCheckOk = String(e).includes("violates check constraint");
-  }
+  const orderCheckOk = await rejectsConstraint(client, "23514", () => client.query(
+    `INSERT INTO orders (user_id, profile_build_id, order_item_type, order_item_id, build_name, amount_eur_cents, currency, status, created_at, updated_at)
+     VALUES ($1, 0, 'GPU', $2, 'Test', 100, 'eur', 'INVALID_STATUS', $3, $4)`,
+    [userId, gpuId, new Date().toISOString(), new Date().toISOString()],
+  ));
   assert(orderCheckOk, "invalid order status rejected by CHECK constraint");
 
   // ── 10. Test UNIQUE constraints ──
   console.log("\n--- UNIQUE Constraints ---");
-  let uniqueOk = false;
-  try {
-    await pool.query(
-      `INSERT INTO gpus (name, brand, vram_gb, architecture, tdp_watts, ai_score, price_eur)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-      ["NVIDIA RTX 4090", "NVIDIA", 24, "Ada Lovelace", 450, 100, 999],
-    );
-  } catch (e: unknown) {
-    uniqueOk = String(e).includes("violates unique constraint");
-  }
+  const uniqueOk = await rejectsConstraint(client, "23505", () => client.query(
+    `INSERT INTO gpus (name, brand, vram_gb, architecture, tdp_watts, ai_score, price_eur)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    ["NVIDIA RTX 4090", "NVIDIA", 24, "Ada Lovelace", 450, 100, 999],
+  ));
   assert(uniqueOk, "duplicate gpu name rejected by UNIQUE constraint");
 
   // ── 11. Test FK constraints ──
   console.log("\n--- FK Constraints ---");
-  let fkOk = false;
-  try {
-    await pool.query(
-      `INSERT INTO profile_builds (profile_key, profile_label, build_name, target_model, ram_gb, storage_gb, estimated_price_eur, notes, source_refs, cpu_id, gpu_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-      ["test", "Test", "Test Build", "Test", 32, 1000, 2000, "test", "test", 99999, 99999],
-    );
-  } catch (e: unknown) {
-    fkOk = String(e).includes("violates foreign key constraint");
-  }
+  const fkOk = await rejectsConstraint(client, "23503", () => client.query(
+    `INSERT INTO profile_builds (profile_key, profile_label, build_name, target_model, ram_gb, storage_gb, estimated_price_eur, notes, source_refs, cpu_id, gpu_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+    ["test", "Test", "Test Build", "Test", 32, 1000, 2000, "test", "test", 99999, 99999],
+  ));
   assert(fkOk, "invalid FK references rejected");
 
   // ── 12. Full-table row counts ──
@@ -549,22 +560,25 @@ async function main() {
     "estonian_price_checks", "price_history", "schema_migrations", "seed_runs",
   ];
   for (const t of allTables) {
-    const r = await pool.query(`SELECT COUNT(*) AS cnt FROM ${t}`);
+    const r = await client.query(`SELECT COUNT(*) AS cnt FROM ${t}`);
     console.log(`  ${t}: ${r.rows[0]?.cnt} rows`);
   }
+}
 
-  // ── 7. Cleanup ──
-  console.log("\n--- Cleanup ---");
-  await pool.query("DELETE FROM schema_migrations WHERE version = 99");
-  await pool.query("DELETE FROM seed_runs WHERE seed_version = 99");
-  await pool.query("DELETE FROM stripe_webhook_events WHERE event_id LIKE 'evt_test_%'");
-  await pool.query("DELETE FROM estonian_price_checks WHERE category = 'gpu'");
-  await pool.query("DELETE FROM price_history WHERE source = 'test_source'");
-  await pool.query("DELETE FROM orders WHERE user_id IN (SELECT id FROM users WHERE email LIKE 'test%@smoke.com')");
-  await pool.query("DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE email LIKE 'test%@smoke.com')");
-  await pool.query("DELETE FROM users WHERE email LIKE 'test%@smoke.com'");
-  await pool.query("DELETE FROM gpus WHERE name = 'SMOKE_TEST_GPU'");
-  console.log("  cleaned up test data");
+async function main() {
+  const connectionString = process.argv[2];
+  if (!connectionString) {
+    console.error("Usage: tsx scripts/pg-smoke-test.ts <DATABASE_URL>");
+    process.exitCode = 1;
+    return;
+  }
+  const client = new Client({ connectionString, ssl: false });
+  try {
+    await client.connect();
+    await withSmokeSchema(client, () => runChecks(client));
+  } finally {
+    await client.end();
+  }
 
   // ── Summary ──
   console.log(`\n${"=".repeat(50)}`);
@@ -574,12 +588,15 @@ async function main() {
     console.log(`${failures} FAILURE(S) — see above`);
   }
   console.log(`${"=".repeat(50)}\n`);
-
-  await pool.end();
-  process.exit(failures > 0 ? 1 : 0);
+  if (failures > 0) process.exitCode = 1;
 }
 
-main().catch((e) => {
-  console.error("Fatal:", e);
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((error: unknown) => {
+    const reason = error instanceof Error && error.message === DISPOSABLE_DATABASE_REQUIRED
+      ? DISPOSABLE_DATABASE_REQUIRED
+      : "Check the disposable database URL, schema privileges and smoke assertions.";
+    console.error(`PostgreSQL smoke test failed. ${reason}`);
+    process.exitCode = 1;
+  });
+}
