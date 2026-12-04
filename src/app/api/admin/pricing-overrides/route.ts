@@ -6,7 +6,7 @@ import {
   upsertAdminPricingOverride,
 } from "@/lib/db";
 import { checkRateLimit, requestOriginIsAllowed } from "@/lib/request-utils";
-import { requireAdminAccess } from "@/lib/server/admin-auth";
+import { requireAdminAccess, requireAdminSession } from "@/lib/server/admin-auth";
 import { revalidatePublicPricingCaches } from "@/lib/server/public-cache-invalidation";
 import { logEvent, requestIdFromHeaders } from "@/lib/server/structured-log";
 
@@ -38,16 +38,16 @@ export async function GET(request: Request) {
 
 export async function POST(request: Request) {
   const requestId = requestIdFromHeaders(request.headers);
-  const auth = await requireAdminAccess(request);
+  const auth = await requireAdminSession();
   if (!auth.ok) {
     return NextResponse.json({ message: "Admin access required." }, { status: auth.status });
   }
 
-  if (auth.actor === "session" && !requestOriginIsAllowed(request)) {
+  if (!requestOriginIsAllowed(request)) {
     return NextResponse.json({ message: "Request origin is not allowed." }, { status: 403 });
   }
 
-  const rateLimitKey = auth.actor === "session" ? `admin:pricing-overrides-write:${auth.userId}` : "admin:pricing-overrides-write:bearer";
+  const rateLimitKey = `admin:pricing-overrides-write:${auth.userId}`;
   if (!(await checkRateLimit(rateLimitKey, 20, 60_000))) {
     return NextResponse.json({ message: "Too many requests. Please try again later." }, { status: 429 });
   }
@@ -68,7 +68,7 @@ export async function POST(request: Request) {
     return NextResponse.json({ message: "Pricing overrides are limited to health-critical checkout items." }, { status: 400 });
   }
 
-  const createdBy = auth.actor === "session" ? `admin_user:${auth.userId ?? "unknown"}` : "admin_bearer";
+  const createdBy = `admin_user:${auth.userId}`;
   const result = await upsertAdminPricingOverride({
     category,
     itemId,

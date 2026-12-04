@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { markOrderFulfilledForAdmin, recordAdminOrderAction } from "@/lib/db";
 import { checkRateLimit, requestOriginIsAllowed } from "@/lib/request-utils";
-import { requireAdminAccess } from "@/lib/server/admin-auth";
+import { requireAdminSession } from "@/lib/server/admin-auth";
 import { logEvent, requestIdFromHeaders, safeErrorReason } from "@/lib/server/structured-log";
 
 export const dynamic = "force-dynamic";
@@ -13,16 +13,16 @@ type FulfillBody = {
 export async function POST(request: Request) {
   const requestId = requestIdFromHeaders(request.headers);
   const startedAt = Date.now();
-  const auth = await requireAdminAccess(request);
+  const auth = await requireAdminSession();
   if (!auth.ok) {
     return NextResponse.json({ message: "Admin access required." }, { status: auth.status });
   }
 
-  if (auth.actor === "session" && !requestOriginIsAllowed(request)) {
+  if (!requestOriginIsAllowed(request)) {
     return NextResponse.json({ message: "Request origin is not allowed." }, { status: 403 });
   }
 
-  const rateLimitKey = auth.actor === "session" ? `admin:mark-fulfilled:${auth.userId}` : "admin:mark-fulfilled:bearer";
+  const rateLimitKey = `admin:mark-fulfilled:${auth.userId}`;
   if (!(await checkRateLimit(rateLimitKey, 20, 60_000))) {
     return NextResponse.json({ message: "Too many requests. Please try again later." }, { status: 429 });
   }
@@ -36,7 +36,7 @@ export async function POST(request: Request) {
   try {
     const result = await markOrderFulfilledForAdmin({
       orderId,
-      adminUserId: auth.actor === "session" ? auth.userId ?? null : null,
+      adminUserId: auth.userId,
     });
     const actionResult = result.ok
       ? result.alreadyFulfilled
@@ -54,7 +54,7 @@ export async function POST(request: Request) {
     await recordAdminOrderAction({
       orderId,
       action: "mark_fulfilled",
-      actorUserId: auth.actor === "session" ? auth.userId ?? null : null,
+      actorUserId: auth.userId,
       result: actionResult,
       message,
     }).catch(() => null);
